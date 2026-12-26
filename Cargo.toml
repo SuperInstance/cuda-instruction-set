@@ -1,9 +1,12 @@
 [package]
 name = "cuda-instruction-set"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Agent-native instruction set with confidence propagation, A2A encoding, and biological instinct opcodes"
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/SuperInstance/cuda-instruction-set"
+exclude = ["message-in-a-bottle/"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

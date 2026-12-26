@@ -19,14 +19,33 @@ and cuda-axiom deliberation into one bytecode format.
 - Energy (0x70-0x77): ATP budgets, apoptosis
 - System (0x78-0x7F): Debug, barriers, resources
 
-## Confidence Propagation
-Every ArithConf operation propagates uncertainty using Bayesian fusion:
-  post_conf = 1 / (1/conf_a + 1/conf_b)
-This ensures confidence decreases monotonically through computation chains.
+## Encoding
+
+One opcode byte, then the operands:
+
+| Opcodes | Operand bytes |
+|---|---|
+| NOP, RET, DUP, HALT, YIELD, NOP_SYS | 0 |
+| ENTER, LEAVE | 1 |
+| MOVI, JMP, JZ, JNZ, CALL | 3: register, then a little-endian `i16` |
+| other Control, ArithConf, Logic, Compare, Stack, SIMD | 2 |
+| A2A, Memory, Type, and other Perception, Instinct, Energy, System | a little-endian `u16` length, then that many |
+
+Jump offsets are in bytes, counted from the first byte of the jump instruction.
+
+## Confidence
+
+This crate encodes and decodes instructions; it does not execute them.
+`Confidence::fuse` combines two values in series, `1 / (1/a + 1/b)`, which is
+never larger than either. It is not Bayesian evidence fusion.
 */
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeExamples;
 
 /// Confidence value in [0.0, 1.0]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -39,22 +58,22 @@ impl Confidence {
     pub const MEDIUM: Confidence = Confidence(0.5);
     pub const LOW: Confidence = Confidence(0.1);
 
+    /// Clamps to [0, 1]; NaN becomes 0.
     pub fn new(v: f32) -> Self {
+        if v.is_nan() {
+            return Confidence::ZERO;
+        }
         Confidence(v.clamp(0.0, 1.0))
     }
 
-    /// Bayesian fusion of two independent confidences
+    /// Series combination `1 / (1/a + 1/b)`: never above either input, and 0
+    /// if either is 0 or not a positive number.
     pub fn fuse(a: Confidence, b: Confidence) -> Confidence {
-        if a.0 <= 0.0 && b.0 <= 0.0 {
+        let (a, b) = (Confidence::new(a.0).0, Confidence::new(b.0).0);
+        if a <= 0.0 || b <= 0.0 {
             return Confidence::ZERO;
         }
-        if a.0 <= 0.0 {
-            return b;
-        }
-        if b.0 <= 0.0 {
-            return a;
-        }
-        Confidence::new(1.0 / (1.0 / a.0 + 1.0 / b.0))
+        Confidence::new(1.0 / (1.0 / a + 1.0 / b))
     }
 
     /// Sequential composition: confidence decreases
@@ -81,7 +100,7 @@ pub enum OpCategory {
     System,
 }
 
-/// All agent opcodes (80 instructions)
+/// All agent opcodes (128 instructions)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum Opcode {
@@ -242,9 +261,9 @@ pub enum Opcode {
 
 impl Opcode {
     pub fn from_byte(b: u8) -> Option<Self> {
-        // SAFETY: all values 0x00-0x7F are valid opcodes
+        // SAFETY: `Opcode` is `repr(u8)` with a variant for each of 0x00..=0x7F.
         if b <= 0x7F {
-            Some(unsafe { std::mem::transmute(b) })
+            Some(unsafe { std::mem::transmute::<u8, Opcode>(b) })
         } else {
             None
         }
@@ -480,75 +499,71 @@ impl Instruction {
         }
     }
 
-    /// Encode to bytes
-    pub fn encode(&self) -> Vec<u8> {
-        let mut bytes = vec![self.opcode.to_byte()];
-        // Variable-length payload: 2-byte length prefix for complex ops
-        match self.opcode.category() {
-            OpCategory::A2A | OpCategory::Memory | OpCategory::Type => {
-                let len = self.operands.len() as u16;
-                bytes.push((len & 0xFF) as u8);
-                bytes.push(((len >> 8) & 0xFF) as u8);
-                bytes.extend(&self.operands);
-            }
-            _ => {
-                bytes.extend(&self.operands);
-            }
+    /// Operand bytes an opcode always takes, or `None` if they are prefixed
+    /// with their length.
+    fn fixed_len(op: Opcode) -> Option<usize> {
+        match op {
+            Opcode::Nop
+            | Opcode::Ret
+            | Opcode::Dup
+            | Opcode::Halt
+            | Opcode::Yield
+            | Opcode::NopSys => Some(0),
+            Opcode::Enter | Opcode::Leave => Some(1),
+            Opcode::MovI | Opcode::Jmp | Opcode::Jz | Opcode::Jnz | Opcode::Call => Some(3),
+            _ => match op.category() {
+                OpCategory::Control
+                | OpCategory::ArithConf
+                | OpCategory::Logic
+                | OpCategory::Compare
+                | OpCategory::Stack
+                | OpCategory::SIMD => Some(2),
+                _ => None,
+            },
         }
-        bytes
     }
 
-    /// Decode from bytes, returns (instruction, bytes_consumed)
-    pub fn decode(data: &[u8]) -> Option<(Self, usize)> {
-        if data.is_empty() {
-            return None;
+    /// Encode to bytes. Errors if the operand count does not fit the opcode.
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        let got = self.operands.len();
+        let mut bytes = vec![self.opcode.to_byte()];
+        match Self::fixed_len(self.opcode) {
+            Some(want) if want != got => {
+                return Err(format!(
+                    "{} takes {want} operand bytes, got {got}",
+                    self.opcode
+                ));
+            }
+            Some(_) => {}
+            None => {
+                let len = u16::try_from(got)
+                    .map_err(|_| format!("{}: {got} operand bytes is too many", self.opcode))?;
+                bytes.extend(len.to_le_bytes());
+            }
         }
-        let op = Opcode::from_byte(data[0])?;
-        let (operands, consumed) = match op.category() {
-            OpCategory::A2A | OpCategory::Memory | OpCategory::Type => {
-                if data.len() < 3 {
-                    return None;
-                }
-                let len = (data[1] as u16) | ((data[2] as u16) << 8);
-                let end = 3 + len as usize;
-                if data.len() < end {
-                    return None;
-                }
-                (data[3..end].to_vec(), end)
-            }
-            OpCategory::Control
-            | OpCategory::ArithConf
-            | OpCategory::Logic
-            | OpCategory::Compare
-            | OpCategory::Stack
-            | OpCategory::SIMD => {
-                // Fixed format: opcode + operands (1-3 bytes typical)
-                let op_len = match op {
-                    Opcode::MovI | Opcode::Jmp | Opcode::Jz | Opcode::Jnz | Opcode::Call => 4, // op + rd + imm16
-                    Opcode::Nop
-                    | Opcode::Ret
-                    | Opcode::Halt
-                    | Opcode::Yield
-                    | Opcode::Dup
-                    | Opcode::NopSys => 1,
-                    Opcode::Enter | Opcode::Leave => 2, // op + frame_size
-                    _ => 3,                             // op + rd + rs
-                };
-                let ops = if data.len() >= op_len {
-                    data[1..op_len].to_vec()
-                } else {
-                    vec![]
-                };
-                (ops, op_len)
-            }
-            _ => (vec![], 1),
+        bytes.extend(&self.operands);
+        Ok(bytes)
+    }
+
+    /// Decode from bytes, returns (instruction, bytes_consumed).
+    ///
+    /// Returns `None` for an unknown opcode or a truncated instruction.
+    pub fn decode(data: &[u8]) -> Option<(Self, usize)> {
+        let op = Opcode::from_byte(*data.first()?)?;
+        let (start, len) = match Self::fixed_len(op) {
+            Some(len) => (1, len),
+            None => (
+                3,
+                usize::from(u16::from_le_bytes([*data.get(1)?, *data.get(2)?])),
+            ),
         };
+        let operands = data.get(start..start + len)?.to_vec();
         Some((
             Instruction {
                 opcode: op,
                 operands,
             },
-            consumed,
+            start + len,
         ))
     }
 }
@@ -558,6 +573,7 @@ pub struct Assembler {
     pub instructions: Vec<Instruction>,
     pub labels: std::collections::HashMap<String, usize>,
     pub unresolved: Vec<(String, usize)>,
+    repeated: Option<String>,
 }
 
 impl Assembler {
@@ -566,6 +582,7 @@ impl Assembler {
             instructions: vec![],
             labels: std::collections::HashMap::new(),
             unresolved: vec![],
+            repeated: None,
         }
     }
 
@@ -574,8 +591,10 @@ impl Assembler {
     }
 
     pub fn label(&mut self, name: &str) {
-        self.labels
-            .insert(name.to_string(), self.instructions.len());
+        let here = self.instructions.len();
+        if self.labels.insert(name.to_string(), here).is_some() {
+            self.repeated = Some(name.to_string());
+        }
     }
 
     pub fn emit_jmp(&mut self, label: &str) {
@@ -584,24 +603,47 @@ impl Assembler {
         self.emit(Instruction::new(Opcode::Jmp, vec![0, 0, 0])); // placeholder
     }
 
+    /// Encode the program, filling in jump offsets (in bytes, from the start of
+    /// the jump). Errors on an unknown or repeated label, an offset beyond `i16`
+    /// or an instruction that cannot be encoded.
     pub fn assemble(&mut self) -> Result<Vec<u8>, String> {
-        // Resolve labels
-        for (label, idx) in &self.unresolved {
-            if let Some(&target) = self.labels.get(label) {
-                let offset = target as i16 - *idx as i16;
-                if let Some(ref mut insn) = self.instructions.get_mut(*idx) {
-                    insn.operands = vec![0, (offset & 0xFF) as u8, ((offset >> 8) & 0xFF) as u8];
-                }
-            } else {
-                return Err(format!("Unresolved label: {}", label));
-            }
+        if let Some(name) = &self.repeated {
+            return Err(format!("Label defined twice: {name}"));
         }
-        // Encode all
+        // Byte position of each instruction, and of the end.
+        let mut starts = vec![0usize];
         let mut bytecode = vec![];
         for insn in &self.instructions {
-            bytecode.extend(insn.encode());
+            bytecode.extend(insn.encode()?);
+            starts.push(bytecode.len());
+        }
+        for (label, idx) in &self.unresolved {
+            let target = *self
+                .labels
+                .get(label)
+                .ok_or_else(|| format!("Unresolved label: {label}"))?;
+            let (Some(&from), Some(&to)) = (starts.get(*idx), starts.get(target)) else {
+                return Err(format!("Label {label} points outside the program"));
+            };
+            let offset = i16::try_from(to as i64 - from as i64)
+                .map_err(|_| format!("Jump to {label} is too far"))?;
+            let [lo, hi] = offset.to_le_bytes();
+            match self.instructions.get_mut(*idx) {
+                Some(insn) if insn.operands.len() == 3 => {
+                    insn.operands = vec![0, lo, hi];
+                    bytecode[from + 2] = lo;
+                    bytecode[from + 3] = hi;
+                }
+                _ => return Err(format!("No jump to patch for {label}")),
+            }
         }
         Ok(bytecode)
+    }
+}
+
+impl Default for Assembler {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -626,9 +668,13 @@ impl Disassembler {
                     lines.push(format!("{:04X}: {} {}", pc, insn.opcode.name(), ops_str));
                 }
                 pc += consumed;
-            } else {
+            } else if Opcode::from_byte(data[pc]).is_none() {
                 lines.push(format!("{:04X}: ???", pc));
                 pc += 1;
+            } else {
+                // Where the next instruction starts is not known.
+                lines.push(format!("{:04X}: ??? truncated", pc));
+                break;
             }
         }
         lines
@@ -647,56 +693,56 @@ pub struct A2AMessage {
 }
 
 impl A2AMessage {
-    pub fn encode(&self) -> Vec<u8> {
-        let intent_bytes = self.intent.as_bytes();
+    /// Errors if `intent` is over 255 bytes, `confidence` is outside [0, 1] or
+    /// `trust_level` is not finite.
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        let intent = self.intent.as_bytes();
+        let len = u8::try_from(intent.len())
+            .map_err(|_| format!("intent is {} bytes; the limit is 255", intent.len()))?;
+        if !(0.0..=1.0).contains(&self.confidence.0) || !self.trust_level.is_finite() {
+            return Err("confidence or trust_level is out of range".to_string());
+        }
         let mut out = vec![];
-        out.extend(&self.sender_id.to_le_bytes());
-        out.push(intent_bytes.len() as u8);
-        out.extend(intent_bytes);
-        out.extend(&self.confidence.0.to_le_bytes());
-        out.extend(&self.payload_hash.to_le_bytes());
-        out.extend(&self.trust_level.to_le_bytes());
+        out.extend(self.sender_id.to_le_bytes());
+        out.push(len);
+        out.extend(intent);
+        out.extend(self.confidence.0.to_le_bytes());
+        out.extend(self.payload_hash.to_le_bytes());
+        out.extend(self.trust_level.to_le_bytes());
         out.push(self.priority);
-        out
+        Ok(out)
     }
 
+    /// Returns `None` unless `data` is exactly one message that
+    /// [`A2AMessage::encode`] could have written.
     pub fn decode(data: &[u8]) -> Option<Self> {
-        if data.len() < 4 + 1 + 4 + 8 + 4 + 1 {
+        let (sender, rest) = split::<4>(data)?;
+        let ([len], rest) = split::<1>(rest)?;
+        let len = usize::from(len);
+        let intent = std::str::from_utf8(rest.get(..len)?).ok()?.to_string();
+        let (confidence, rest) = split::<4>(&rest[len..])?;
+        let (hash, rest) = split::<8>(rest)?;
+        let (trust, rest) = split::<4>(rest)?;
+        let confidence = f32::from_le_bytes(confidence);
+        let trust_level = f32::from_le_bytes(trust);
+        if rest.len() != 1 || !(0.0..=1.0).contains(&confidence) || !trust_level.is_finite() {
             return None;
         }
-        let sender_id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-        let intent_len = data[4] as usize;
-        if data.len() < 5 + intent_len + 4 + 8 + 4 + 1 {
-            return None;
-        }
-        let intent = String::from_utf8_lossy(&data[5..5 + intent_len]).to_string();
-        let mut offset = 5 + intent_len;
-        let confidence = f32::from_le_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-        ]);
-        offset += 4;
-        let payload_hash = u64::from_le_bytes(data[offset..offset + 8].try_into().ok()?);
-        offset += 8;
-        let trust_level = f32::from_le_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-        ]);
-        offset += 4;
-        let priority = data[offset];
         Some(A2AMessage {
-            sender_id,
+            sender_id: u32::from_le_bytes(sender),
             intent,
-            confidence: Confidence::new(confidence),
-            payload_hash,
+            confidence: Confidence(confidence),
+            payload_hash: u64::from_le_bytes(hash),
             trust_level,
-            priority,
+            priority: rest[0],
         })
     }
+}
+
+/// The first `N` bytes and the remainder.
+fn split<const N: usize>(data: &[u8]) -> Option<([u8; N], &[u8])> {
+    let head = data.get(..N)?.try_into().ok()?;
+    Some((head, &data[N..]))
 }
 
 #[cfg(test)]
@@ -735,7 +781,7 @@ mod tests {
     #[test]
     fn test_instruction_encode_decode() {
         let insn = Instruction::reg2(Opcode::CAdd, 0, 1);
-        let bytes = insn.encode();
+        let bytes = insn.encode().unwrap();
         assert_eq!(bytes, vec![0x08, 0, 1]);
         let (decoded, consumed) = Instruction::decode(&bytes).unwrap();
         assert_eq!(decoded.opcode, Opcode::CAdd);
@@ -746,7 +792,7 @@ mod tests {
     #[test]
     fn test_movi_encode_decode() {
         let insn = Instruction::reg_imm(Opcode::MovI, 0, -42);
-        let bytes = insn.encode();
+        let bytes = insn.encode().unwrap();
         let (decoded, _) = Instruction::decode(&bytes).unwrap();
         assert_eq!(decoded.opcode, Opcode::MovI);
         assert_eq!(decoded.operands[0], 0);
@@ -765,7 +811,7 @@ mod tests {
             trust_level: 0.9,
             priority: 3,
         };
-        let encoded = msg.encode();
+        let encoded = msg.encode().unwrap();
         let decoded = A2AMessage::decode(&encoded).unwrap();
         assert_eq!(decoded.sender_id, 42);
         assert_eq!(decoded.intent, "investigate_anomaly");
